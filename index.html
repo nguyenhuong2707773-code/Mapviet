@@ -197,6 +197,8 @@ html[data-layout="portrait"] .app{max-width:560px}
 .hz span{text-align:center}
 .hz.ok span{opacity:.9}
 @keyframes hzpulse{to{transform:scale(1.14)}}
+.app .home{grid-auto-rows:max-content;align-content:start}
+.home .res a.gmap{display:block;text-align:center;margin-top:10px;padding:12px;border-radius:12px;background:#1f7bff;color:#fff;font-weight:700;text-decoration:none}
 .app .home.shut{display:none}
 .findrow{display:none;position:absolute;left:12px;bottom:max(2px,calc(env(safe-area-inset-bottom,0px) - 22px));z-index:530;gap:8px;align-items:center}
 .stage.idle .findrow{display:flex}
@@ -991,6 +993,7 @@ const EXC=()=>{const a=[];if(settings.avoidToll)a.push('toll');if(settings.avoid
 let CHOOSING=false;
 async function chooseDest(d){
  if(CHOOSING)return;CHOOSING=true;
+ shutHome();toast('Đang tính đường tới '+(d.name||'điểm đến')+'…',8);
  try{
   ALT.i=0;
   unlockAudio();enableCompass();
@@ -1699,8 +1702,16 @@ $('#mAR').onclick=()=>setMode('ar');$('#mMap').onclick=()=>setMode('map');
 $('#b3d').onclick=()=>{settings.map3d=!settings.map3d;saveSettings();refreshMapBtns();S.follow=true;$('#locate').hidden=true;updateMarker()};
 $('#bNorth').onclick=()=>{settings.northUp=!settings.northUp;saveSettings();refreshMapBtns();updateMarker()};
 
-setInterval(()=>{$('#sndBar').hidden=settings.muted||!!(actx&&actx.state==='running')},500);
-$('#sndBar').onclick=()=>{unlockAudio();beep(true)};
+/* đã chạm là ẩn ngay; một số máy không báo đúng trạng thái âm thanh */
+let sndTapped=false;
+addEventListener('click',()=>{sndTapped=true;$('#sndBar').hidden=true},true);
+setInterval(()=>{$('#sndBar').hidden=sndTapped||settings.muted||!!(actx&&actx.state==='running')},500);
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')sndTapped=false});
+$('#sndBar').onclick=()=>{unlockAudio();beep(true);say('Âm lượng thử nghiệm','nav',true)};
+/* thu gọn dòng ghi nguồn bản đồ; vẫn xem được khi bấm (i) */
+let attrTap=0;
+$('#map').addEventListener('click',e=>{if(e.target.closest('.maplibregl-ctrl-attrib'))attrTap=Date.now()},true);
+setInterval(()=>{if(Date.now()-attrTap<8000)return;const a=document.querySelector('.maplibregl-ctrl-attrib.maplibregl-compact-show');if(a){a.classList.remove('maplibregl-compact-show');a.removeAttribute('open')}},400);
 /* ---------- HUD kính lái ---------- */
 let hudFlip=LS.get('dd.hudFlip',true),hudIcon='';
 function hudTick(){
@@ -1769,25 +1780,52 @@ function renderChips(){const c=$('#chips');c.innerHTML='';
 renderChips();
 /* Tìm quanh vị trí đang đứng: trạm xăng, bãi đỗ, quán ăn */
 const NEAR=[['⛽ Trạm xăng','Trạm xăng','[amenity=fuel]'],['🅿️ Bãi đỗ xe','Bãi đỗ xe','[amenity=parking][access!~"private|customers|permit"][parking!~"lane|street_side"]'],['🍜 Quán ăn','Quán ăn','[amenity~"^(restaurant|fast_food|food_court)$"]'],['☕ Cà phê','Quán cà phê','[amenity=cafe]'],['🛣️ Trạm dừng chân','Trạm dừng chân','[highway~"^(rest_area|services)$"]',25000],['🔌 Trạm sạc','Trạm sạc xe điện','[amenity=charging_station]',10000]];
+const NEAR_TERM={'Trạm xăng':'fuel','Bãi đỗ xe':'parking','Quán ăn':'restaurant','Quán cà phê':'cafe','Trạm dừng chân':'services','Trạm sạc xe điện':'charging_station'};
+const NEAR_CACHE={};let NEAR_ID=0;
+const withTimeout=ms=>{const c=new AbortController();setTimeout(()=>c.abort(),ms);return c.signal};
+async function nearNominatim(def,p){
+ const r=def[3]||3000,dl=r/111320,dn=dl/Math.cos(rad(p.lat));
+ const res=await fetch(`https://nominatim.openstreetmap.org/search?format=jsonv2&limit=40&bounded=1&accept-language=vi&viewbox=${p.lon-dn},${p.lat+dl},${p.lon+dn},${p.lat-dl}&q=${encodeURIComponent('['+NEAR_TERM[def[1]]+']')}`,{signal:withTimeout(7000)});
+ if(!res.ok)throw new Error('HTTP '+res.status);
+ return (await res.json()).map(x=>({lat:+x.lat,lon:+x.lon,name:x.name||def[1]}));
+}
+async function nearOverpass(def,p){
+ const q=`[out:json][timeout:9];nwr(around:${def[3]||3000},${p.lat},${p.lon})${def[2]};out center tags 80;`;
+ const one=async h=>{const r=await fetch(h,{method:'POST',body:'data='+encodeURIComponent(q),headers:{'Content-Type':'application/x-www-form-urlencoded'},signal:withTimeout(10000)});if(!r.ok)throw new Error('HTTP '+r.status);return r.json()};
+ const j=await Promise.any(['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter','https://overpass.private.coffee/api/interpreter'].map(one));
+ return j.elements.map(e=>{const c=e.center||e,t=e.tags||{};return{lat:c.lat,lon:c.lon,name:t.name||t.brand||t.operator||def[1]}}).filter(x=>x.lat!=null);
+}
 async function findNear(def){
- const box=$('#res');$('#home').classList.remove('mini');
+ const box=$('#res'),id=++NEAR_ID;openHome();
+ const show=html=>{box.innerHTML=html;box.scrollIntoView({block:'nearest'})};
  let p=S.pos;
  if(!p){
-  box.innerHTML='<div class="hint">Đang chờ tín hiệu GPS…</div>';toast('Đang chờ GPS để tìm '+def[1].toLowerCase(),4);
+  show('<div class="hint">Đang chờ tín hiệu GPS…</div>');
   for(let i=0;i<15&&!S.pos;i++)await new Promise(r=>setTimeout(r,1000));
   p=S.pos||LAST;
-  if(!p){box.innerHTML='<div class="hint">Chưa có vị trí GPS. Kiểm tra GPS của xe hoặc bấm "Chạy thử".</div>';toast('Chưa có vị trí GPS',5,'bad');return}
+  if(id!==NEAR_ID)return;
+  if(!p){show('<div class="hint">Chưa có vị trí GPS. Cho phép Vị trí rồi thử lại.</div>');return}
  }
- box.innerHTML='<div class="hint">Đang tìm '+def[1].toLowerCase()+' gần bạn…</div>';
- try{
-  const j=await overpass(`[out:json][timeout:15];nwr(around:${def[3]||3000},${p.lat},${p.lon})${def[2]};out center tags 80;`);
-  const list=j.elements.map(e=>{const c=e.center||e,t=e.tags||{};return{lat:c.lat,lon:c.lon,name:t.name||t.brand||t.operator||def[1],d:dist(p,{lat:c.lat,lon:c.lon})}}).filter(x=>x.lat!=null).sort((a,b)=>a.d-b.d).slice(0,8);
-  box.innerHTML='';if(!list.length){box.innerHTML='<div class="hint">Không thấy '+def[1].toLowerCase()+' trong '+((def[3]||3000)/1000)+' km quanh bạn.</div>';return}
-  list.forEach(x=>{const b=document.createElement('button'),t=document.createElement('b'),sp=document.createElement('span');t.textContent=x.name;sp.textContent=`${fmtD(x.d)} · ${def[1]}`;b.append(t,sp);b.onclick=()=>chooseDest({lat:x.lat,lon:x.lon,name:x.name});box.appendChild(b)});
- }catch(e){box.innerHTML='<div class="hint">Không tìm được lúc này. Kiểm tra mạng rồi thử lại.</div>';toast('Không tìm được '+def[1].toLowerCase()+'. Kiểm tra mạng',5,'bad')}
+ show('<div class="hint">⏳ Đang tìm '+def[1].toLowerCase()+' gần bạn…</div>');
+ const key=def[1]+p.lat.toFixed(2)+p.lon.toFixed(2);
+ let list=NEAR_CACHE[key],failed=false;
+ if(!list){
+  list=[];
+  try{list=await nearNominatim(def,p)}catch(e){failed=true}
+  if(!list.length){try{list=await nearOverpass(def,p);failed=false}catch(e){failed=true}}
+  if(list.length)NEAR_CACHE[key]=list;
+ }
+ if(id!==NEAR_ID)return;
+ list=list.map(x=>Object.assign({},x,{d:dist(p,x)})).sort((a,b)=>a.d-b.d).slice(0,8);
+ box.innerHTML='';
+ if(!list.length)box.innerHTML='<div class="hint">'+(failed?'Máy chủ tìm kiếm đang bận.':'Dữ liệu bản đồ chưa có '+def[1].toLowerCase()+' quanh đây.')+' Bấm nút dưới để tìm bằng Google Maps.</div>';
+ list.forEach(x=>{const b=document.createElement('button'),t=document.createElement('b'),sp=document.createElement('span');t.textContent=x.name;sp.textContent=`${fmtD(x.d)} · ${def[1]}`;b.append(t,sp);b.onclick=()=>chooseDest({lat:x.lat,lon:x.lon,name:x.name});box.appendChild(b)});
+ const g=document.createElement('a');g.className='gmap';g.target='_blank';g.rel='noopener';g.textContent='Tìm '+def[1].toLowerCase()+' trên Google Maps ↗';
+ g.href=`https://www.google.com/maps/search/${encodeURIComponent(def[1])}/@${p.lat.toFixed(6)},${p.lon.toFixed(6)},15z`;box.appendChild(g);
+ box.scrollIntoView({block:list.length>3?'start':'nearest'});
 }
 {const b=document.createElement('button');b.className='chip';b.textContent='📍 Chia sẻ vị trí';b.onclick=()=>{const p=S.pos;if(!p){toast('Chưa có vị trí GPS',3,'bad');return}
- const url=`https://www.google.com/maps?q=${p.lat.toFixed(6)},${p.lon.toFixed(6)}`;
+ const url=`https://www.google.com/maps?q=${p.lat.toFixed(6)},${p.lon.toFixed(6)}`;shutHome();
  if(navigator.share)navigator.share({title:'Vị trí của tôi',text:'Vị trí của tôi (MapViet)',url}).catch(()=>{});else if(navigator.clipboard)navigator.clipboard.writeText(url).then(()=>toast('Đã chép liên kết vị trí, dán gửi qua Zalo hoặc Messenger',5,'good'))};$('#nearChips').appendChild(b)}
 NEAR.forEach(d=>{const b=document.createElement('button');b.className='chip';b.textContent=d[0];b.onclick=()=>findNear(d);$('#nearChips').appendChild(b)});
 $('#endBtn').before(Object.assign(document.createElement('button'),{id:'altBtn',className:'chip',textContent:'Đường khác',onclick:async()=>{
@@ -1907,6 +1945,7 @@ document.querySelectorAll('[data-q]').forEach(b=>b.onclick=()=>{
 const openHome=()=>{$('#home').classList.remove('shut','mini')},shutHome=()=>{$('#q').blur();$('#home').classList.add('shut')};
 $('#grab').onclick=shutHome;
 $('#findBtn').onclick=openHome;
+$('#map').addEventListener('click',()=>{if(!S.route)shutHome()});
 /* nói địa điểm ngay từ nút ngoài màn hình; chạm lần nữa để dừng nghe */
 $('#findMic').onclick=()=>$('#micBtn').click();
 new MutationObserver(()=>$('#findMic').classList.toggle('on',$('#micBtn').classList.contains('on'))).observe($('#micBtn'),{attributes:true,attributeFilter:['class']});
